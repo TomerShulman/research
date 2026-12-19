@@ -9,8 +9,11 @@ computes every reported metric, and writes a single file:
                           by-accessibility-bin, and by-source-x-arm breakdowns as named
                           lists (no per-concern CSVs — one file, one source of truth)
 
-Run:  python3 scripts/build_aggregates.py [--check]
-  --check  also print a reconciliation vs the study's published numbers (BAKED below).
+Run:  python3 scripts/build_aggregates.py [--check] [--uncertainty]
+  --check        also print a reconciliation vs the study's published numbers (BAKED below).
+  --uncertainty  also print a 95% bootstrap interval and a sign-flip permutation p-value for
+                 each stratified paired accuracy difference, on this sample. Seeded; does not
+                 change data/aggregates.json.
 
 Convention: "domain-collapse" = average a metric within each domain first, then average
 those domain means within a group (ax-high / ax-low). Every group mean uses this unless noted.
@@ -323,7 +326,8 @@ put("accuracy_empty_by_arm", empty_stack)
 # cells are (domain x arm x category), only cells containing BOTH a site and a web answer
 # count, cell means collapse to the domain, and the domain is the unit. This mirrors the
 # paper's estimator exactly (minus the permutation p-values).
-def paired(sub, cellkey, valfn):
+def paired_domains(sub, cellkey, valfn):
+    """Per-domain (site, web) means over the cells that hold both, and the cell count."""
     cells=collections.defaultdict(lambda:{"site":[],"web":[]})
     for a in sub:
         v=valfn(a)
@@ -334,11 +338,15 @@ def paired(sub, cellkey, valfn):
         if v["site"] and v["web"]:
             ncells+=1
             per_dom[k[0]].append((sum(v["site"])/len(v["site"]), sum(v["web"])/len(v["web"])))
-    if len(per_dom) < 5: return None
-    dsite=[sum(c[0] for c in cs)/len(cs) for cs in per_dom.values()]
-    dweb =[sum(c[1] for c in cs)/len(cs) for cs in per_dom.values()]
+    doms=[(sum(c[0] for c in cs)/len(cs), sum(c[1] for c in cs)/len(cs)) for cs in per_dom.values()]
+    return doms, ncells
+def paired(sub, cellkey, valfn):
+    doms, ncells = paired_domains(sub, cellkey, valfn)
+    if len(doms) < 5: return None
+    dsite=[d[0] for d in doms]
+    dweb =[d[1] for d in doms]
     ms=sum(dsite)/len(dsite); mw=sum(dweb)/len(dweb)
-    return {"n_domains":len(per_dom),"n_cells":ncells,
+    return {"n_domains":len(doms),"n_cells":ncells,
             "site_pct":round(100*ms,1),"web_pct":round(100*mw,1),
             "diff_pp":round(100*(ms-mw),1),
             "lift_pct":round(100*(ms/mw-1)) if mw else None}
@@ -471,3 +479,31 @@ if "--check" in sys.argv:
     print("  (stratified paired; fact fate domain-collapsed), recomputed here on the sample.")
     print("  The plain acc_*/verdict_* tokens are the simpler pooled split, kept for the")
     print("  corpus-wide view; its full-corpus values are baked. See data/README.md.")
+
+# ---------------------------------------------------------------- uncertainty on the paired differences
+# The domain is the unit, as in the estimator: each domain gives one site-minus-web difference,
+# and the published diff_pp is their mean. The interval resamples domains with replacement
+# (percentile bootstrap). The p-value flips the sign of each domain's difference at random,
+# which is the null that site and web are exchangeable within a domain (two-sided, with the
+# +1 correction). These are computed on the ~20% sample, so they are wider than the paper's.
+if "--uncertainty" in sys.argv:
+    import random
+    B = 10000
+    def interval_and_p(doms, seed=20260):
+        d = [s_ - w_ for s_, w_ in doms]; n = len(d); obs = sum(d)/n
+        rng = random.Random(seed)
+        boot = sorted(sum(rng.choice(d) for _ in range(n))/n for _ in range(B))
+        lo, hi = boot[int(0.025*B)], boot[int(0.975*B)-1]
+        extreme = sum(abs(sum(x if rng.random() < 0.5 else -x for x in d))/n >= abs(obs)-1e-12 for _ in range(B))
+        return obs, lo, hi, (extreme+1)/(B+1)
+    rows = [("all answers", acc_join, lambda a:(a["domain"],a["arm"],a["category"]), graded),
+            ("empty answers", acc_join, lambda a:(a["domain"],a["arm"],a["category"]), empty_of)]
+    rows += [(f"intent {c}", [a for a in acc_join if a["category"]==c], lambda a:(a["domain"],a["arm"]), graded) for c in CATS]
+    rows += [(f"arm {r}", [a for a in acc_join if a["arm"]==r], lambda a:(a["domain"],a["category"]), graded) for r in ARMS]
+    print(f"\n  stratified paired site-minus-web difference, this sample, {B:,} resamples\n")
+    print(f"  {'slice':22s} {'domains':>7}  {'diff_pp':>7}  {'95% interval':>17}  {'p':>7}")
+    for label, sub, key, fn in rows:
+        doms, _ = paired_domains(sub, key, fn)
+        if len(doms) < 5: continue
+        obs, lo, hi, p = interval_and_p(doms)
+        print(f"  {label:22s} {len(doms):>7}  {100*obs:>+7.1f}  [{100*lo:>+6.1f}, {100*hi:>+6.1f}]  {p:>7.4f}")
